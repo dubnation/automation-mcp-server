@@ -263,7 +263,7 @@ TOOLS = [
 
 
 def build_server(app: App) -> Server:
-    def list_tools(ctx, params) -> types.ListToolsResult:
+    async def list_tools(ctx, params) -> types.ListToolsResult:
         app.capture_session(ctx)
         return types.ListToolsResult(tools=[types.Tool(**t) for t in TOOLS])
 
@@ -274,9 +274,11 @@ def build_server(app: App) -> Server:
         on_list_tools=list_tools,
         on_call_tool=_call_tool_handler(app),
     )
+    async def on_initialized(ctx, params) -> None:
+        app.capture_session(ctx)
+
     server.add_notification_handler(
-        "notifications/initialized", types.NotificationParams,
-        lambda ctx, params: app.capture_session(ctx),
+        "notifications/initialized", types.NotificationParams, on_initialized,
     )
     return server
 
