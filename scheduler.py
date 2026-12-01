@@ -1,0 +1,238 @@
+"""Scheduler: a plain loop with no LLM involvement.
+
+Wakes every few seconds (or when tick() is called directly in tests), finds
+automations whose next_run_at is due, runs them, records results, updates
+statuses, and hands fired/failed/expired events to the channel module.
+
+Rate limiting is applied here so a flapping condition cannot flood the
+session; the rearm cooldown is the rising-edge rule (fires only when the
+condition transitions from unmet to met).
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from datetime import datetime, timedelta, timezone
+
+import db as db_module
+import runner
+import config as config_module
+
+
+def _iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def default_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class Scheduler:
+    def __init__(
+        self,
+        database: db_module.Database,
+        cfg: "config_module.Config",
+        on_event=None,
+        run_fn=None,
+        now_fn=None,
+    ):
+        self.db = database
+        self.cfg = cfg
+        self.on_event = on_event if on_event is not None else _null_on_event
+        self.run_fn = run_fn if run_fn is not None else runner.run_once
+        self.now_fn = now_fn if now_fn is not None else default_now
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    # -- public API --------------------------------------------------------
+
+    def start(self) -> None:
+        if self._thread is None:
+            self._thread = threading.Thread(target=self.run_forever, daemon=True, name="scheduler")
+            self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def run_forever(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.tick()
+            except Exception:
+                # Failures are visible: log loudly, never crash the process.
+                import logging
+
+                logging.getLogger(__name__).exception("scheduler tick failed")
+            self._stop.wait(self.cfg.scheduler_poll_seconds)
+
+    def tick(self) -> None:
+        """One pass: expire, deliver queued events, run everything due."""
+        now = self.now_fn()
+        now_iso = _iso(now)
+
+        self._retry_unnotified()
+        self._expire_overdue(now_iso)
+        self._deliver_pending()  # retry pending event deliveries again after expiry pass
+
+        for auto in self.db.due_automations(now_iso):
+            self._run_one(auto, now_iso)
+
+    # -- internals -----------------------------------------------------------
+
+    def _retry_unnotified(self) -> None:
+        """Startup rule: re-attempt delivery of any event left unnotified."""
+        for event in self.db.unnotified_events():
+            self._deliver(event)
+
+    def _deliver_pending(self) -> None:
+        self._retry_unnotified()
+
+    def _expire_overdue(self, now_iso: str) -> None:
+        for auto in self.db.expired_automations(now_iso):
+            self.db.update_automation(auto["id"], status="expired", last_error=None)
+            self._record_and_push(
+                auto, "expired", now_iso,
+                summary="Automation expired and stopped running.",
+            )
+
+    def _run_one(self, auto: dict, now_iso: str) -> None:
+        spec = json.loads(auto["spec_json"])
+        prev_value = auto["last_value"]
+        if prev_value is not None:
+            prev_value = _coerce_value(prev_value)
+
+        result = self.run_fn(
+            spec,
+            prev_value,
+            timeout_seconds=self.cfg.timeout_seconds,
+            allow_private=self.cfg.allow_private_addresses,
+            max_raw_text_chars=self.cfg.max_raw_text_chars,
+        )
+        self.db.add_run(
+            auto["id"], now_iso,
+            result.raw_text[: self.cfg.max_raw_text_chars],
+            _value_str(result.parsed_value, result.error),
+            result.condition_met if not result.error else None,
+            result.error,
+            max_runs=self.cfg.run_retention_per_automation,
+        )
+
+        if result.error:
+            error = result.error[:300]
+            self.db.update_automation(
+                auto["id"],
+                status="failed",
+                last_error=error,
+                last_run_at=now_iso,
+            )
+            self._record_and_push(
+                auto, "failed", now_iso,
+                summary=f"Automation failed and stopped: {error}",
+                raw_text=result.raw_text,
+                error=error,
+            )
+            return
+
+        interval_iso = _iso(
+            self.now_fn() + timedelta(seconds=int(spec.get("interval_seconds", 60)))
+        )
+        on_fire = spec.get("on_fire", "stop")
+        op = (spec.get("condition") or {}).get("op", "==")
+        rising_edge = not auto["last_condition_met"]
+
+        if result.condition_met:
+            if on_fire == "rearm" and op != "changed" and not rising_edge:
+                # Cooldown: stays met continuously, so no new edge; rearm waits.
+                self.db.update_automation(
+                    auto["id"], next_run_at=interval_iso,
+                    last_value=_value_str(result.parsed_value),
+                    last_run_at=now_iso, last_condition_met=True,
+                )
+                return
+            self.db.update_automation(
+                auto["id"],
+                status="fired" if on_fire == "stop" else "active",
+                next_run_at=None if on_fire == "stop" else interval_iso,
+                last_value=_value_str(result.parsed_value),
+                last_run_at=now_iso,
+                last_condition_met=True,
+                fired_at=now_iso if on_fire == "stop" else auto.get("fired_at"),
+            )
+            self._record_and_push(
+                auto, "fired", now_iso,
+                summary=(
+                    f"Condition met: {spec.get('parse', 'text')} value "
+                    f"{result.parsed_value!r} {op} "
+                    f"{(spec.get('condition') or {}).get('value')!r}"
+                ),
+                parsed_value=result.parsed_value,
+                raw_text=result.raw_text,
+            )
+        else:
+            self.db.update_automation(
+                auto["id"],
+                next_run_at=interval_iso,
+                last_value=_value_str(result.parsed_value),
+                last_run_at=now_iso,
+                last_condition_met=False,
+            )
+
+    def _record_and_push(
+        self,
+        auto: dict,
+        event_type: str,
+        now_iso: str,
+        *,
+        summary: str,
+        parsed_value: object = None,
+        raw_text: str = "",
+        error: str | None = None,
+    ) -> None:
+        """Record the event, apply the per-hour rate limit, then push."""
+        spec = json.loads(auto["spec_json"])
+        rate_limited = False
+        since = _iso(self.now_fn() - timedelta(hours=1))
+        if self.db.event_count_since(auto["id"], since) >= self.cfg.max_events_per_hour_per_automation:
+            rate_limited = True
+
+        payload = {
+            "automation_id": auto["id"],
+            "name": auto["name"],
+            "event_type": event_type,
+            "timestamp": now_iso,
+            "summary": summary,
+            "parsed_value": _value_str(parsed_value),
+            "condition": json.dumps(spec.get("condition", {}), sort_keys=True),
+            "note_for_agent": spec.get("note_for_agent", "")[:500],
+            "raw_text_excerpt": (raw_text or "")[: self.cfg.max_event_text_chars],
+            "error": error or "",
+            "rate_limited": rate_limited,
+        }
+        event_id = self.db.add_event(auto["id"], event_type, payload, now_iso)
+        if rate_limited:
+            # Deliberately suppressed: mark notified so it is never retried.
+            payload["summary"] = summary + " (suppressed: rate limit)"
+            self.db.mark_event_notified(event_id)
+            return
+        delivered = self.on_event(payload)
+        if delivered:
+            self.db.mark_event_notified(event_id)
+
+
+def _coerce_value(text: str):
+    """Turn the stored last_value string back into the typed value when possible."""
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return text
+
+
+def _value_str(value, error: str | None = None) -> str:
+    if error:
+        return ""
+    return str(value) if value is not None else ""
+
+
+def _null_on_event(payload: dict) -> bool:
+    return False

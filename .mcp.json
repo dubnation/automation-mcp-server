@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "automations": {
+      "command": "/Users/balamac22/Desktop/events_mcp/.venv/bin/python",
+      "args": ["/Users/balamac22/Desktop/events_mcp/server.py"],
+      "env": {
+        "AUTOMATIONS_DB": "/Users/balamac22/Desktop/events_mcp/data/automations.db",
+        "AUTOMATIONS_CONFIG": "/Users/balamac22/Desktop/events_mcp/config.json"
+      }
+    }
+  }
+}
