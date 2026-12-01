@@ -18,6 +18,7 @@ import httpx
 __all__ = ["RunResult", "run_once", "close_browser", "evaluate_condition", "parse_value"]
 
 SUPPORTED_OPS = ("<", "<=", ">", ">=", "==", "!=", "contains", "changed")
+MAX_REDIRECTS = 5
 
 
 @dataclass
@@ -65,7 +66,10 @@ def parse_value(raw: str, kind: str) -> object:
 def evaluate_condition(parsed: object, prev: object, op: str, condition_value: str) -> bool:
     """Evaluate the condition. All inputs come from the saved spec, not from page data."""
     if op == "changed":
-        return str(parsed) != str(prev) if prev is not None else True
+        if prev is None:
+            # First run: establish a baseline. Only later differences fire.
+            return False
+        return str(parsed) != str(prev)
     if op not in SUPPORTED_OPS:
         raise ValueError(f"unknown operator: {op!r}")
 
@@ -261,11 +265,21 @@ def run_once(
     timeout_seconds: float = 15,
     allow_private: bool = False,
     max_raw_text_chars: int = 2000,
+    domain_allowed=None,
 ) -> RunResult:
-    """Fetch per spec, extract, parse, evaluate the condition. Never raises."""
+    """Fetch per spec, extract, parse, evaluate the condition. Never raises.
+
+    domain_allowed(hostname) -> bool is the creation-time allowlist gate; it
+    is re-applied to every redirect and subresource hop.
+    """
     result = RunResult(prev_value=prev_value)
     try:
-        raw, notes = _fetch_and_extract(spec, timeout_seconds=timeout_seconds, allow_private=allow_private)
+        raw, notes = _fetch_and_extract(
+            spec,
+            timeout_seconds=timeout_seconds,
+            allow_private=allow_private,
+            domain_allowed=domain_allowed,
+        )
         result.raw_text = raw[:max_raw_text_chars]
         result.meta.update(notes)
 
@@ -286,11 +300,32 @@ def run_once(
     return result
 
 
-def _fetch_and_extract(spec: dict, *, timeout_seconds: float, allow_private: bool) -> tuple[str, dict]:
+def _check_hop(
+    url: str,
+    *,
+    allow_private: bool,
+    domain_allowed=None,
+    hop_label: str = "request URL",
+) -> str:
+    """Gate one request/redirect hop: scheme, hostname, SSRF, allowlist.
+
+    Returns the hostname. Raises ValueError with a clear reason otherwise.
+    """
+    try:
+        hostname = validate_url_for_fetch(url, allow_private=allow_private)
+    except ValueError as exc:
+        raise ValueError(f"{hop_label} failed the gate: {exc}") from None
+    if domain_allowed is not None and not domain_allowed(hostname):
+        raise ValueError(f"{hop_label} points at non-allowlisted host {hostname!r}")
+    return hostname
+
+
+def _fetch_and_extract(spec: dict, *, timeout_seconds: float, allow_private: bool,
+                       domain_allowed=None) -> tuple[str, dict]:
     fetch = spec["fetch"]
     url = fetch["url"]
     mode = fetch.get("mode", "http")
-    hostname = validate_url_for_fetch(url, allow_private=allow_private)
+    _check_hop(url, allow_private=allow_private, domain_allowed=domain_allowed)
 
     extract = spec["extract"]
     extract_type = extract["type"]
@@ -299,15 +334,38 @@ def _fetch_and_extract(spec: dict, *, timeout_seconds: float, allow_private: boo
     notes: dict = {}
 
     if mode == "http":
+        # Follow redirects by hand so every hop passes the same scheme/SSRF/
+        # allowlist gate as the initial URL. httpx's follow_redirects would
+        # bypass those checks.
         with httpx.Client(
             timeout=timeout_seconds,
-            follow_redirects=True,
+            follow_redirects=False,
             headers={"User-Agent": "automation-mcp/0.1 (+localhost automation runner)"},
         ) as client:
-            response = client.get(url)
-            response.raise_for_status()
+            response = None
+            current = url
+            for hop in range(MAX_REDIRECTS + 1):
+                response = client.get(current)
+                if response.is_redirect:
+                    if hop == MAX_REDIRECTS:
+                        raise ValueError(f"too many redirects (limit {MAX_REDIRECTS})")
+                    location = response.headers.get("location")
+                    if not location:
+                        raise ValueError("redirect without a Location header")
+                    current = str(httpx.URL(response.request.url).join(location))
+                    _check_hop(
+                        current,
+                        allow_private=allow_private,
+                        domain_allowed=domain_allowed,
+                        hop_label=f"redirect (hop {hop + 1})",
+                    )
+                    continue
+                break
+            if response.status_code >= 400:
+                raise ValueError(f"HTTP {response.status_code} from the page")
             body = response.text
         notes["mode"] = "http"
+        notes["final_url"] = str(response.request.url)
         if extract_type == "css":
             return _extract_html(body, selector), notes
         if extract_type == "jsonpath":
@@ -321,7 +379,23 @@ def _fetch_and_extract(spec: dict, *, timeout_seconds: float, allow_private: boo
             raise ValueError("browser mode supports only css extraction in v0")
         browser = _get_browser()
         page = browser.new_page()
+
+        def gate(route):
+            """Block any request (redirect or subresource) to a gated target."""
+            try:
+                _check_hop(
+                    route.request.url,
+                    allow_private=allow_private,
+                    domain_allowed=domain_allowed,
+                    hop_label="page subrequest",
+                )
+            except ValueError:
+                route.abort()
+                return
+            route.continue_()
+
         try:
+            page.route("**/*", gate)
             page.set_default_timeout(timeout_seconds * 1000)
             page.goto(url, wait_until="domcontentloaded", timeout=timeout_seconds * 1000)
             wait_for = fetch.get("wait_for") or selector

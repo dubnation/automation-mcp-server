@@ -68,7 +68,7 @@ async def main() -> None:
         print("created automation:", payload["id"], "|", payload["summary"])
 
         # Expect the failed-push within ~45s: interval 30s + one tick cycle.
-        deadline = asyncio.get_running_loop().time() + 50
+        deadline = asyncio.get_running_loop().time() + 115
         got = None
         while asyncio.get_running_loop().time() < deadline:
             try:

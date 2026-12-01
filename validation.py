@@ -205,8 +205,8 @@ def validate_spec(spec: object, cfg: config_module.Config, existing_active: int 
     if note is not None:
         if not isinstance(note, str):
             raise ValidationError(["note_for_agent must be a string"])
-        if len(note) > 1000:
-            raise ValidationError(["note_for_agent must be at most 1000 characters"])
+        if len(note) > 300:
+            raise ValidationError(["note_for_agent must be at most 300 characters"])
         normalized["note_for_agent"] = note.strip()
     if expires is not None:
         normalized["expires"] = expires.isoformat().replace("+00:00", "Z")

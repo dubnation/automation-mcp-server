@@ -137,7 +137,7 @@ class TestParsingAndConditions:
     @pytest.mark.parametrize("op,value,expected", [
         ("<", "5", False), ("<=", "5", True), (">", "5", False),
         (">=", "5", True), ("==", "5", True), ("!=", "5", False),
-        ("contains", "5", True), ("changed", "", True), ("<", "6", True),
+        ("contains", "5", True), ("<", "6", True),
     ])
     def test_ops_on_numbers(self, op, value, expected):
         assert runner.evaluate_condition(5.0, None, op, value) == expected
@@ -151,7 +151,64 @@ class TestParsingAndConditions:
         assert runner.evaluate_condition("abc", None, "<", "abd") is True
 
 
-class TestSsrf:
+class TestChangedBaseline:
+    def test_changed_with_no_baseline_is_false(self):
+        """Reviewer bug 1: 'changed' must not fire on the first run — it
+        records a baseline and fires only on later differences."""
+        assert runner.evaluate_condition("08:45", None, "changed", "") is False
+        assert runner.evaluate_condition("08:45", "08:45", "changed", "") is False
+        assert runner.evaluate_condition("09:00", "08:45", "changed", "") is True
+
+    def test_changed_via_run_once_first_run(self, http_base_url):
+        url = f"{http_base_url}/static_page.html"
+        result = runner.run_once(make_spec(url, op="changed", value=""), allow_private=True)
+        assert result.error is None
+        assert result.condition_met is False  # baseline, no fire
+
+
+class TestRedirectGatingAndSsrf:
+    """Reviewer fix: redirects must pass the same gate as the initial URL."""
+
+    def test_follows_redirect_within_gate(self, http_base_url):
+        """/redirect-to-self is a 302 to the same host; the runner follows it
+        by hand and reads the target page."""
+        result = runner.run_once(
+            make_spec(f"{http_base_url}/redirect-to-self", selector="#clock-time",
+                      op="==", value="08:45"),
+            allow_private=True)
+        assert result.error is None, result.error
+        assert result.raw_text == "08:45"
+
+    def test_redirect_to_private_host_blocked_when_disallowed(self, http_base_url):
+        """A redirect to a private target must fail with a redirect-specific
+        label from the per-hop gate."""
+        with pytest.raises(ValueError) as excinfo:
+            runner._check_hop("http://127.0.0.1:9/x", allow_private=False,
+                              hop_label="redirect (hop 1)")
+        assert "redirect" in str(excinfo.value).lower()
+        assert "private" in str(excinfo.value).lower()
+
+    def test_redirect_to_non_allowlisted_host_blocked(self, http_base_url):
+        """Per-hop allowlist: the redirect target's host must be allowlisted,
+        not just the original URL's host."""
+        result = runner.run_once(
+            make_spec(f"{http_base_url}/redirect-to-localhost", selector="#x",
+                      op="==", value="y"),
+            allow_private=True,
+            domain_allowed=lambda host: host == "127.0.0.1")
+        assert result.error is not None
+        assert "redirect" in result.error.lower()
+        assert "localhost" in result.error.lower()
+
+    def test_redirect_loop_capped(self, http_base_url):
+        """More than MAX_REDIRECTS hops must stop with a clear error."""
+        result = runner.run_once(
+            make_spec(f"{http_base_url}/redirect-self-forever", selector="#x",
+                      op="==", value="y"),
+            allow_private=True)
+        assert result.error is not None
+        assert "too many redirects" in result.error.lower()
+
     def test_private_ip_rejected_when_disallowed(self, http_base_url):
         spec = make_spec(http_base_url + "/static_page.html")
         with pytest.raises(ValueError):

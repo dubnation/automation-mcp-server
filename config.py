@@ -36,6 +36,7 @@ DEFAULTS = {
     "max_expiry_days": 7,
     "timeout_seconds": 15,
     "max_events_per_hour_per_automation": 10,
+    "max_consecutive_failures": 3,
     "run_retention_per_automation": 20,
     "max_raw_text_chars": 2000,
     "max_event_text_chars": 500,
@@ -59,6 +60,7 @@ class Config:
         self.max_expiry_days: int = int(merged["max_expiry_days"])
         self.timeout_seconds: float = float(merged["timeout_seconds"])
         self.max_events_per_hour_per_automation: int = int(merged["max_events_per_hour_per_automation"])
+        self.max_consecutive_failures: int = int(merged["max_consecutive_failures"])
         self.run_retention_per_automation: int = int(merged["run_retention_per_automation"])
         self.max_raw_text_chars: int = int(merged["max_raw_text_chars"])
         self.max_event_text_chars: int = int(merged["max_event_text_chars"])

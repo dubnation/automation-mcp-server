@@ -23,7 +23,8 @@ CREATE TABLE IF NOT EXISTS automations (
     last_error TEXT,
     last_value TEXT,
     last_run_at TEXT,
-    last_condition_met INTEGER
+    last_condition_met INTEGER,
+    consecutive_errors INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -78,6 +79,12 @@ class Database:
         self._conn.execute("PRAGMA journal_mode=WAL")
         with self._lock:
             self._conn.executescript(_SCHEMA)
+            # Light migration: add columns introduced after v0.1 for existing DBs.
+            columns = {r[1] for r in self._conn.execute("PRAGMA table_info(automations)")}
+            if "consecutive_errors" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE automations ADD COLUMN consecutive_errors INTEGER NOT NULL DEFAULT 0"
+                )
             self._conn.commit()
 
     # -- automations -------------------------------------------------------
@@ -142,6 +149,7 @@ class Database:
         last_value: str | None = None,
         last_run_at: str | None = None,
         last_condition_met: bool | None = None,
+        consecutive_errors: int | None = None,
         fired_at: str | None = None,
     ) -> None:
         sets, values = [], []
@@ -152,6 +160,7 @@ class Database:
             ("last_value", last_value),
             ("last_run_at", last_run_at),
             ("last_condition_met", None if last_condition_met is None else int(last_condition_met)),
+            ("consecutive_errors", None if consecutive_errors is None else int(consecutive_errors)),
             ("fired_at", fired_at),
         ):
             if value is not None:

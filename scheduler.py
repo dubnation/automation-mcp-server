@@ -119,6 +119,7 @@ class Scheduler:
                 timeout_seconds=self.cfg.timeout_seconds,
                 allow_private=self.cfg.allow_private_addresses,
                 max_raw_text_chars=self.cfg.max_raw_text_chars,
+                domain_allowed=self.cfg.domain_allowed,
             )
         except Exception as exc:  # a fetcher that raises becomes a failed run
             result = runner.RunResult(error=f"{type(exc).__name__}: {exc}")
@@ -131,25 +132,42 @@ class Scheduler:
             max_runs=self.cfg.run_retention_per_automation,
         )
 
-        if result.error:
-            error = result.error[:300]
-            self.db.update_automation(
-                auto["id"],
-                status="failed",
-                last_error=error,
-                last_run_at=now_iso,
-            )
-            self._record_and_push(
-                auto, "failed", now_iso,
-                summary=f"Automation failed and stopped: {error}",
-                raw_text=result.raw_text,
-                error=error,
-            )
-            return
-
         interval_iso = _iso(
             self.now_fn() + timedelta(seconds=int(spec.get("interval_seconds", 60)))
         )
+
+        if result.error:
+            error = result.error[:300]
+            consecutive = int(auto.get("consecutive_errors") or 0) + 1
+            if consecutive >= self.cfg.max_consecutive_failures:
+                # Transient blips were retried; this is the give-up point.
+                self.db.update_automation(
+                    auto["id"],
+                    status="failed",
+                    last_error=error,
+                    last_run_at=now_iso,
+                    consecutive_errors=consecutive,
+                )
+                self._record_and_push(
+                    auto, "failed", now_iso,
+                    summary=(
+                        f"Automation gave up and stopped after {consecutive} "
+                        f"consecutive errors. Last: {error}"
+                    ),
+                    raw_text=result.raw_text,
+                    error=error,
+                )
+            else:
+                # Grace: stay active and try again on the next slot.
+                self.db.update_automation(
+                    auto["id"],
+                    next_run_at=interval_iso,
+                    last_error=error,
+                    last_run_at=now_iso,
+                    consecutive_errors=consecutive,
+                )
+            return
+
         on_fire = spec.get("on_fire", "stop")
         op = (spec.get("condition") or {}).get("op", "==")
         rising_edge = not auto["last_condition_met"]
@@ -161,6 +179,7 @@ class Scheduler:
                     auto["id"], next_run_at=interval_iso,
                     last_value=_value_str(result.parsed_value),
                     last_run_at=now_iso, last_condition_met=True,
+                    consecutive_errors=0,
                 )
                 return
             self.db.update_automation(
@@ -171,6 +190,7 @@ class Scheduler:
                 last_run_at=now_iso,
                 last_condition_met=True,
                 fired_at=now_iso if on_fire == "stop" else auto.get("fired_at"),
+                consecutive_errors=0,
             )
             self._record_and_push(
                 auto, "fired", now_iso,
@@ -189,6 +209,7 @@ class Scheduler:
                 last_value=_value_str(result.parsed_value),
                 last_run_at=now_iso,
                 last_condition_met=False,
+                consecutive_errors=0,
             )
 
     def _record_and_push(
@@ -223,7 +244,7 @@ class Scheduler:
             "summary": summary,
             "parsed_value": _value_str(parsed_value),
             "condition": json.dumps(spec.get("condition", {}), sort_keys=True),
-            "note_for_agent": spec.get("note_for_agent", "")[:500],
+            "note_for_agent": spec.get("note_for_agent", "")[:300],
             "raw_text_excerpt": (raw_text or "")[: self.cfg.max_event_text_chars],
             "error": error_note,
             "rate_limited": rate_limited,
@@ -236,14 +257,6 @@ class Scheduler:
             delivered = self.on_event(payload)
             if delivered:
                 self.db.mark_event_notified(event_id)
-
-
-def _coerce_value(text: str):
-    """Turn the stored last_value string back into the typed value when possible."""
-    try:
-        return float(text)
-    except (TypeError, ValueError):
-        return text
 
 
 def _value_str(value, error: str | None = None) -> str:

@@ -73,8 +73,8 @@ async def main() -> None:
             got_payload = json.loads(got.content[0].text)
             assert got_payload["ok"] is True
             assert got_payload["status"] == "active"
-            # first run happens after one interval (30s); wait it out
-            for _ in range(16):
+            # the give-up event takes 3 consecutive errors x 30s + tick cycle
+            for _ in range(45):
                 await asyncio.sleep(3)
                 got = await session.call_tool("get_automation", {"id": automation_id})
                 got_payload = json.loads(got.content[0].text)
