@@ -58,7 +58,9 @@ class App:
     # -- session capture + channel wiring ---------------------------------
 
     def capture_session(self, ctx) -> None:
-        if self.session is None and getattr(ctx, "session", None) is not None:
+        if ctx is None or self.session is not None:
+            return
+        if getattr(ctx, "session", None) is not None:
             self.session = ctx.session
             if self.channel is not None and not self._wired():
                 self.channel.wire(self._push_coro)
@@ -142,7 +144,7 @@ class App:
             "fired_at": auto["fired_at"],
             "last_error": auto["last_error"],
             "run_count": self.db.run_count(auto["id"]),
-            "notified": latest_event["notified"] if latest_event else None,
+            "notified": bool(latest_event["notified"]) if latest_event else None,
             "latest_event": latest_event,
         }
 
@@ -177,6 +179,7 @@ class App:
         if not events:
             return None
         return bool(events[0]["notified"])
+
 
 
 def _all_events(database: db_module.Database, automation_id: str) -> list[dict]:

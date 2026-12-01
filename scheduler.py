@@ -67,13 +67,13 @@ class Scheduler:
             self._stop.wait(self.cfg.scheduler_poll_seconds)
 
     def tick(self) -> None:
-        """One pass: expire, deliver queued events, run everything due."""
+        """One pass: deliver queued events, expire, run everything due."""
         now = self.now_fn()
         now_iso = _iso(now)
 
         self._retry_unnotified()
         self._expire_overdue(now_iso)
-        self._deliver_pending()  # retry pending event deliveries again after expiry pass
+        self._retry_unnotified()  # expiry itself may have produced new events
 
         for auto in self.db.due_automations(now_iso):
             self._run_one(auto, now_iso)
@@ -81,12 +81,22 @@ class Scheduler:
     # -- internals -----------------------------------------------------------
 
     def _retry_unnotified(self) -> None:
-        """Startup rule: re-attempt delivery of any event left unnotified."""
-        for event in self.db.unnotified_events():
-            self._deliver(event)
+        """Re-attempt delivery of any event still marked unnotified.
 
-    def _deliver_pending(self) -> None:
-        self._retry_unnotified()
+        Covers the restart rule (surviving unnotified events) and events that
+        fired before the session channel was available.
+        """
+        for event in self.db.unnotified_events():
+            try:
+                payload = json.loads(event["payload_json"])
+            except ValueError:
+                self.db.mark_event_notified(event["id"])
+                continue
+            if payload.get("rate_limited"):
+                self.db.mark_event_notified(event["id"])
+                continue
+            if self.on_event(payload):
+                self.db.mark_event_notified(event["id"])
 
     def _expire_overdue(self, now_iso: str) -> None:
         for auto in self.db.expired_automations(now_iso):
@@ -98,17 +108,20 @@ class Scheduler:
 
     def _run_one(self, auto: dict, now_iso: str) -> None:
         spec = json.loads(auto["spec_json"])
+        # last_value is stored as str(parsed_value); pass it through unchanged
+        # so 'changed' compares representations consistently across runs.
         prev_value = auto["last_value"]
-        if prev_value is not None:
-            prev_value = _coerce_value(prev_value)
 
-        result = self.run_fn(
-            spec,
-            prev_value,
-            timeout_seconds=self.cfg.timeout_seconds,
-            allow_private=self.cfg.allow_private_addresses,
-            max_raw_text_chars=self.cfg.max_raw_text_chars,
-        )
+        try:
+            result = self.run_fn(
+                spec,
+                prev_value,
+                timeout_seconds=self.cfg.timeout_seconds,
+                allow_private=self.cfg.allow_private_addresses,
+                max_raw_text_chars=self.cfg.max_raw_text_chars,
+            )
+        except Exception as exc:  # a fetcher that raises becomes a failed run
+            result = runner.RunResult(error=f"{type(exc).__name__}: {exc}")
         self.db.add_run(
             auto["id"], now_iso,
             result.raw_text[: self.cfg.max_raw_text_chars],
@@ -195,6 +208,12 @@ class Scheduler:
         since = _iso(self.now_fn() - timedelta(hours=1))
         if self.db.event_count_since(auto["id"], since) >= self.cfg.max_events_per_hour_per_automation:
             rate_limited = True
+            summary += " (suppressed: per-automation event rate limit)"
+            error_note = None
+        if error and not rate_limited:
+            error_note = error
+        else:
+            error_note = None
 
         payload = {
             "automation_id": auto["id"],
@@ -206,18 +225,17 @@ class Scheduler:
             "condition": json.dumps(spec.get("condition", {}), sort_keys=True),
             "note_for_agent": spec.get("note_for_agent", "")[:500],
             "raw_text_excerpt": (raw_text or "")[: self.cfg.max_event_text_chars],
-            "error": error or "",
+            "error": error_note,
             "rate_limited": rate_limited,
         }
         event_id = self.db.add_event(auto["id"], event_type, payload, now_iso)
         if rate_limited:
             # Deliberately suppressed: mark notified so it is never retried.
-            payload["summary"] = summary + " (suppressed: rate limit)"
             self.db.mark_event_notified(event_id)
-            return
-        delivered = self.on_event(payload)
-        if delivered:
-            self.db.mark_event_notified(event_id)
+        else:
+            delivered = self.on_event(payload)
+            if delivered:
+                self.db.mark_event_notified(event_id)
 
 
 def _coerce_value(text: str):

@@ -171,14 +171,14 @@ def _extract_json(raw_text: str, selector: str) -> str:
     path = selector.strip()
     if path.startswith("$"):
         path = path[1:]
-    if path.startswith("."):
-        path = path[1:]
+    if path and path[0] not in ".[":
+        path = "." + path  # bare first key: 'current.price' == '$.current.price'
     if not path:
         current = data
     else:
         current = data
-        tokens = re.findall(r"\.([A-Za-z0-9_\-]+)|\[(\*|\d+)\]", path)
-        for key, index in [(a or b) for a, b in tokens]:
+        for match in re.finditer(r"\.([A-Za-z0-9_\-]+)|\[(\*|\d+)\]", path):
+            key = match.group(1) or match.group(2)
             if isinstance(current, list) and key == "*":
                 raise ValueError("jsonpath [*] requires a following key; scalar paths only in v0")
             if isinstance(current, dict):
@@ -273,9 +273,12 @@ def run_once(
         result.parsed_value = parse_value(raw, parse_kind)
 
         condition = spec["condition"]
-        result.condition_met = evaluate_condition(
-            result.parsed_value, prev_value, condition["op"], str(condition["value"])
-        )
+        op = condition["op"]
+        condition_value = str(condition["value"])
+        if parse_kind == "time_hhmm" and op != "contains":
+            # Compare times in minutes: the condition value is parsed as HH:MM too.
+            condition_value = str(parse_value(condition_value, "time_hhmm"))
+        result.condition_met = evaluate_condition(result.parsed_value, prev_value, op, condition_value)
     except ValueError as exc:
         result.error = str(exc)
     except Exception as exc:  # httpx timeouts, playwright errors, etc.

@@ -159,6 +159,13 @@ def validate_spec(spec: object, cfg: config_module.Config, existing_active: int 
         if "value" not in condition:
             errors.append("condition.value is required")
 
+    if parse == "time_hhmm":
+        if isinstance(condition, dict) and "value" in condition:
+            if not re.match(r"^\s*\d{1,2}:\d{2}\s*$", str(condition["value"])):
+                errors.append(
+                    f"condition.value {condition['value']!r} must be HH:MM "
+                    "when parse is time_hhmm")
+
     # parse/extract compatibility
     if parse == "time_hhmm" and extract.get("type") not in (None, "css", "regex"):
         errors.append("parse time_hhmm works with css and regex extraction, not jsonpath")
@@ -223,9 +230,7 @@ def _normalize_expires(raw: object, cfg: config_module.Config) -> datetime:
     if when <= now:
         raise ValidationError(["expires must be in the future"])
     if when > now + timedelta(days=cfg.max_expiry_days):
-        raise ValidationError(
-            f"expires may be at most {cfg.max_expiry_days} days in the future"
-        )
+        raise ValidationError([f"expires may be at most {cfg.max_expiry_days} days in the future"])
     return when
 
 
